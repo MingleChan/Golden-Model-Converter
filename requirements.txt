@@ -1,1 +1,2 @@
-libclang==18.1.1
+# Default conversion uses only the Python standard library.
+# Optional --clang mode: python -m pip install libclang==18.1.1

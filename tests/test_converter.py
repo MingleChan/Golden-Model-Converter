@@ -1,6 +1,7 @@
 """Run with python3 -m unittest discover -s tests -v."""
 
 import ctypes
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -36,22 +37,23 @@ class ConversionTest(unittest.TestCase):
 
     def test_mixed(self):
         self.example()
-        imports = (self.out / "golden_dpi.sv").read_text()
+        imports = (self.out / "golden_dpi.sv").read_text(encoding="utf-8")
         self.assertIn("dpi_sum(input shortint unsigned arg0[], input chandle arg1)", imports)
         self.assertIn("dpi_scale(inout int arg0[], input int arg1)", imports)
         self.assertIn("dpi_math_bump(inout int arg0, inout bit arg1)", imports)
         self.assertIn("function chandle dpi_math_get_handle()", imports)
         self.assertIn("function int dpi_math_add_2", imports)
-        report = (self.out / "conversion_report.md").read_text()
+        report = (self.out / "conversion_report.md").read_text(encoding="utf-8")
         self.assertIn("sample sum(const sample *a, sample *other)", report)
         self.assertIn("unsigned short dpi_sum(const svOpenArrayHandle", report)
         self.assertIn("bool positive(int i)", report)
         self.assertEqual(report.count("原始签名"), 9)
         self.assertEqual((self.model / "inc/defs.h").read_bytes(),
                          (self.out / "inc/defs.h").read_bytes())
-        self.assertNotIn("dpi_sum", (self.model / "impl/alg.c").read_text())
+        self.assertNotIn("dpi_sum", (self.model / "impl/alg.c").read_text(encoding="utf-8"))
         self.assertIn("已存在", self.convert(status=2).stderr)
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("make"), "Linux build")
     def test_library(self):
         (self.model / "types.h").write_text("""
 #pragma once
@@ -75,7 +77,7 @@ void adjust(int &a) { a = helper(a); }
 }
 """)
         self.convert("-DOFFSET=2")
-        header = (self.out / "golden_dpi.h").read_text()
+        header = (self.out / "golden_dpi.h").read_text(encoding="utf-8")
         self.assertEqual(header.count("dpi_helper("), 1)
         self.assertIn("unsigned short dpi_alg_mode", header)
         self.assertIn("double dpi_plus(float arg0, double arg1)", header)
@@ -89,6 +91,8 @@ void adjust(int &a) { a = helper(a); }
         self.assertEqual(lib.dpi_shift(1 << 62), 1 << 63)
         lib.dpi_check.restype = ctypes.c_ubyte
         self.assertTrue(lib.dpi_check(40))
+        lib.dpi_alg_mode.restype = ctypes.c_ushort
+        self.assertEqual(lib.dpi_alg_mode(1), 1)
         x = ctypes.c_int(20)
         lib.dpi_alg_adjust(ctypes.byref(x))
         self.assertEqual(x.value, 22)
@@ -98,7 +102,8 @@ void adjust(int &a) { a = helper(a); }
 
     def test_unsupported(self):
         (self.model / "bad.cpp").write_text("""
-struct X { int a; };
+struct X { int a; int read(); };
+int X::read() { return a; }
 int by_value(X x) { return x.a; }
 void var(int x, ...) {}
 void callback(int (*cb)(int)) {}
@@ -106,38 +111,94 @@ void matrix(int a[][2]) {}
 template<typename T> T twice(T a) { return a + a; }
 """)
         self.convert(status=2)
-        report = (self.out / "conversion_report.md").read_text()
-        for name in ("by_value", "var", "callback", "matrix", "twice"):
+        report = (self.out / "conversion_report.md").read_text(encoding="utf-8")
+        for name in ("by_value", "var", "callback", "matrix", "twice", "X::read"):
             self.assertIn(name, report)
-        self.assertNotIn('import "DPI-C"', (self.out / "golden_dpi.sv").read_text())
+        self.assertNotIn('import "DPI-C"', (self.out / "golden_dpi.sv").read_text(encoding="utf-8"))
 
     def test_name_collisions(self):
         (self.model / "a.c").write_text("int work(int a) { return a; }\n")
         (self.model / "z.c").write_text("int dpi_work(void) { return 7; }\n")
         self.convert()
-        header = (self.out / "golden_dpi.h").read_text()
+        header = (self.out / "golden_dpi.h").read_text(encoding="utf-8")
         self.assertIn("dpi_work_2(int arg0)", header)
         self.assertIn("dpi_dpi_work(void)", header)
 
-    def test_windows_parse_only(self):
-        import convert
-        source = Path("src/AVP.cpp")
+    def test_python_only(self):
+        # No site packages, compiler binaries, MSVC paths or simulator headers.
         (self.model / "src").mkdir()
+        (self.model / "src/AVP.cpp").write_text(r"""
+#include "svdpi.h"
+#include <iostream>
+#include <vector>
+#include "types.hpp"
+#define HELPER(x) \
+    int hidden(int v) { return (x); }
+using namespace std;
+#ifdef _WIN32
+int windows_only() { return 0; }
+#else
+Word avp(Word a, svBit b) {
+    vector<int> xs = {1, 2};
+    cout << "}" << xs.size() << endl;
+    return a + b;
+}
+#endif
+long wide(size_t n) { return n; }
+void use(Word *data) {}
+void inc(Buf data) { ++data[0]; }
+""")
+        (self.model / "src/types.hpp").write_text("""
+#ifndef TYPES_HPP
+#define TYPES_HPP
+#include <stdint.h>
+/*
+#define BASE int
+#include "unused.h"
+*/
+#define BASE uint16_t
+typedef BASE Element;
+using Word = Element;
+#define COUNT 4
+typedef Word Buf[COUNT];
+#endif
+""")
+        (self.model / "debug.log").touch()
+        env = dict(os.environ, PATH="", INCLUDE="", SVDPI_INC="")
+        subprocess.run([sys.executable, "-I", "-S", ROOT / "convert.py", self.model],
+                       check=True, env=env)
+        self.assertEqual({p.relative_to(self.out).as_posix()
+                          for p in self.out.rglob("*") if p.is_file()},
+                         {"src/AVP.cpp", "src/types.hpp", "Makefile", "golden_dpi.h",
+                          "golden_dpi.sv", "conversion_report.md"})
+        imports = (self.out / "golden_dpi.sv").read_text(encoding="utf-8")
+        self.assertIn("shortint unsigned dpi_avp(input shortint unsigned arg0, input bit arg1)", imports)
+        self.assertIn("longint dpi_wide(input longint unsigned arg0)", imports)
+        self.assertIn("dpi_inc(inout shortint unsigned arg0[])", imports)
+        self.assertIn("dpi_use(input chandle arg0)", imports)
+        self.assertNotIn("windows_only", imports)
+        self.assertNotIn("hidden", imports)
+        self.assertIn("svSize(arg0, 1) < 4", (self.out / "src/AVP.cpp").read_text(encoding="utf-8"))
+        self.assertNotIn(str(self.model), (self.out / "Makefile").read_text(encoding="utf-8"))
+        self.assertNotIn(b"\r", (self.out / "Makefile").read_bytes())
+        if os.environ.get("SVDPI_INC") and sys.platform.startswith("linux"):
+            self.make("all")
+
+    @unittest.skipUnless(importlib.util.find_spec("clang"), "optional libclang")
+    def test_optional_clang(self):
+        import convert
+        source = Path("AVP.cpp")
         (self.model / source).write_text(
             '#include "svdpi.h"\nint avp(svBit b) { return b; }\n')
-        (self.model / "debug.log").touch()
         fallback = self.work / "svdpi.h"
         fallback.write_text(convert.DPI_PARSE_HEADER)
-        exports, skipped, files, used = convert.analyze(
+        exports, skipped, files, used, notices = convert.analyze(
             self.model, [source], ["--target=x86_64-pc-windows-msvc", "-nostdinc"], fallback)
         self.assertTrue(used)
         self.assertEqual(len(exports[source]), 1)
         self.assertEqual(files, {source})
-        self.convert()
-        self.assertEqual({p.relative_to(self.out).as_posix()
-                          for p in self.out.rglob("*") if p.is_file()},
-                         {"src/AVP.cpp", "Makefile", "golden_dpi.h",
-                          "golden_dpi.sv", "conversion_report.md"})
+        self.convert("--clang")
+        self.assertIn("dpi_avp", (self.out / "golden_dpi.h").read_text(encoding="utf-8"))
 
     def test_invalid_input(self):
         self.convert(status=2)

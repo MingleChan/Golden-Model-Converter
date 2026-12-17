@@ -4,50 +4,58 @@
 
 脚本在每份源文件的副本末尾追加 DPI-C 函数定义，将转换后的函数声明集中写入 `golden_dpi.h`，并生成配套的 SV package。算法本体、原有头文件、宏、内部调用和 C++ 重载都沿用原来的类型。比如 `bool` 改成 `svBit` 后，直接修改函数体可能改变赋值和算术行为。通过入口函数转换，算法内部仍按 `bool` 运算。
 
-## Windows 只生成文件
+## 第一步，在 Windows 上转换
 
-在 PowerShell 中执行以下命令。转换阶段不调用 Make、不构建动态库，也不运行模型。
+**Windows 只需要 Python 3.9 或更高版本和 `convert.py`。** 默认使用 Python 标准库，无需 pip 安装、Visual Studio Build Tools、Clang、仿真器或 C/C++ 系统头文件。打开 PowerShell，在脚本目录运行以下命令。
 
 ```powershell
-python -m pip install -r requirements.txt
 python .\convert.py .\AVP_GC
 ```
 
-输出在同级的 `AVP_GC_converted`。只保留源文件、实际引用的项目头文件和其他 include 依赖、生成的 DPI 接口、报告和 Makefile。不会复制未引用的文件或仿真日志。
+脚本将结果写入同级的 `AVP_GC_converted`，不会编译或执行模型。若项目依赖 `AVP_GC\include` 中的头文件，可改用下面的命令。输入根目录默认在搜索路径中。
 
-脚本优先读取真实的 `svdpi.h`。缺失时会临时提供常见 DPI 类型及部分数组函数声明，仅用于解析，报告中会标明。若使用其他 DPI API，请运行 `python .\convert.py .\AVP_GC -I "D:\simulator\include"` 指定真实头文件目录。若缺少 C/C++ 标准头文件，请安装 Visual Studio Build Tools 的 C++ 工作负载和 Windows SDK，必要时从 Developer PowerShell 运行。
+```powershell
+python .\convert.py .\AVP_GC -I .\AVP_GC\include -DENABLE_FILTER -DTAPS=16
+```
 
-输出 Makefile 供后续 Linux 构建使用，`-fPIC` 仅出现在编译命令中。若将输出移至 Linux，请调整外部绝对路径，并核对平台相关类型及条件宏，尤其是 Windows 的 `long` 通常为 32 位，64 位 Linux 通常为 64 位。
+先检查 `conversion_report.md` 中的提示、已生成接口和跳过原因，再把**整个输出目录**复制到 Linux。若目标目录已存在，请先移走旧目录，脚本会拒绝覆盖。
 
-## Linux 转换和可选构建
+## 第二步，在 Linux 上编译
 
-推荐 Linux、Python 3.9+、GNU Make、GCC/G++ 或 Clang/Clang++。解析需要 C/C++ 标准库开发头文件。唯一的 Python 依赖是 `libclang`，用来执行预处理、分析声明和追溯多层别名。建议在虚拟环境中安装，避免与单独的 `clang` Python 包冲突。
+Linux 端需要 GNU Make、相应的 C/C++ 编译器、模型依赖和仿真器提供的真实 `svdpi.h`。无需重新运行 Python 脚本。
 
 ```bash
-python3 -m venv .venv
-. .venv/bin/activate
-python3 -m pip install -r requirements.txt
+cd AVP_GC_converted
+make -j4 SVDPI_INC=/path/to/simulator/include
+```
 
-# 简单项目只需输入一个目录
-python3 convert.py /path/to/golden
+将 `SVDPI_INC` 设为**直接包含 svdpi.h 的目录**，例如 Verilator 安装树下的 `include/vltstd`。也可以编辑 Makefile 中的 `SVDPI_INC ?=`。构建结果为 `libgolden.so`。需要外部库时可以传入 `LDLIBS=-lm` 等选项。`make clean` 只删除编译产物。
 
-# 仓库样例需要补充 inc 搜索路径
+`-I` 和 `-D` 可重复使用。相对路径以运行脚本时的当前目录为准。输入树内的搜索路径会写成相对于输出目录的 Linux 路径。请尽量把项目头文件放在输入树内。外部目录不会随输出一起复制，跨机器时要把 Makefile 中的外部路径调整到 Linux 上的实际位置。
+
+## 解析范围
+
+默认模式只提取函数签名，不解析函数体中的表达式。它按 Linux LP64 约定生成接口，在 Windows 上也将 `long` 和 `size_t` 视为 64 位。默认假设普通 `char` 有符号。其他 ABI 请使用目标平台工具链核对。
+
+- 支持常见的多层 `typedef`、`using`、简单对象宏、命名空间、重载、显式指定底层整数类型的枚举、一维数组和标量引用。系统头文件如 `iostream`、`vector`、`svdpi.h` 保留给 Linux 编译器处理。函数体中可以使用这些库。签名中按值传递的 `std::vector` 等容器仍需手写适配。
+- 按字面量 `#include` 追踪输入树内的头文件。支持常见的 `#ifdef`、`#ifndef`、`#if 0`、`#if defined(...)`、简单数值开关和命令行宏。预设 Linux、LP64 及与源文件对应的 C++ 标识。复杂条件分支可能被跳过，报告会提示。宏拼接、由宏生成的函数和依赖系统头文件定义的类型可能无法识别。应核对报告是否包含所有预期入口。
+- 源文件内容原样复制，再追加接口。请确保跨平台的头文件路径和大小写也能在 Linux 使用。建议源码采用 UTF-8。
+
+### 可选的 Clang 模式
+
+复杂项目可在有完整 C/C++ 开发环境的 Linux 上对**原始模型目录**重新转换。仅指定 `--clang` 时才加载第三方依赖和调用工具链查询。此模式使用本机 Clang 的预处理和类型信息，建议与最终编译平台保持一致。若缺少 `svdpi.h`，此模式会尝试使用临时的常用 DPI 声明。
+
+```bash
+python3 -m pip install libclang==18.1.1
+python3 convert.py --clang ./AVP_GC -I /path/to/simulator/include
+```
+
+### 仓库样例
+
+```bash
 python3 convert.py examples/model -I examples/model/inc
-export SVDPI_INC=/path/to/simulator/include
-make -C examples/model_converted all
+make -C examples/model_converted SVDPI_INC=/path/to/simulator/include
 ```
-
-将 `SVDPI_INC` 设为**直接包含 svdpi.h 的目录**。例如 Verilator 安装树下的 `include/vltstd`。也可以编辑输出 Makefile 中的 `SVDPI_INC ?=`，或运行 `make SVDPI_INC=/path/to/include`。只做转换通常无需安装仿真器。如需用真实的仿真器头文件解析原始源码，转换时可传 `-I "$SVDPI_INC"`。
-
-`-I` 和 `-D` 可重复使用，按运行脚本时的当前目录解析相对路径。输入根目录自动加入搜索路径。输入树内部的搜索路径会重定位至输出树，外部路径保持绝对路径。示例命令如下。
-
-```bash
-python3 convert.py ./golden -I ./golden/include -I ../shared -DENABLE_FILTER -DTAPS=16
-make -C ./golden_converted -j4 SVDPI_INC="$SVDPI_INC" LDLIBS=-lm
-make -C ./golden_converted clean
-```
-
-`clean` 只删除编译产物。再次转换前先移走已有的输出目录，脚本不会覆盖之前的结果。
 
 ## 输出文件
 
@@ -56,12 +64,12 @@ make -C ./golden_converted clean
 | 原相对路径下的源文件和头文件 | 保留目录结构。每个入口和对应算法在同一个编译单元，可调用文件内的 `static` 函数。 |
 | `golden_dpi.h` | 所有入口的 C 原型，包含 `<svdpi.h>`，C++ 使用 `extern "C"`。 |
 | `golden_dpi.sv` | 包名为 `golden_dpi`，包含所有 `import "DPI-C" function` 声明。 |
-| `conversion_report.md` | 逐函数给出定义位置、入口所在文件、原始签名、DPI-C 签名和 SV 导入声明，以及跳过原因。宏生成整个定义时，原签名可能使用 Clang 还原的拼写。 |
+| `conversion_report.md` | 逐函数给出定义位置、入口所在文件、原始签名、DPI-C 签名和 SV 导入声明，以及跳过原因。 |
 | `Makefile` | `all` 以 `-fPIC` 编译所有源文件并链接为 `libgolden.so`，`clean` 清理。C 默认 GNU11，C++ 默认 GNU++17。 |
 
 脚本递归处理 `.c`、`.cc`、`.cpp`、`.cxx`、`.C`。输入根目录的 Makefile、makefile 和 GNUmakefile 在输出中统一被生成的 Makefile 取代。复制时忽略 `.git`、`__pycache__`、`*.so`、`*.o`。输入目录请勿包含符号链接或占用上述生成文件名及 `.dpi_build`。源文件相对路径支持字母、数字、下划线、空格、点、加号、减号和 @。
 
-若 Clang 报错，先根据诊断补齐头文件和宏。解析失败时不发布半成品。至少生成一个入口时退出码为 0，即使部分函数跳过也会在报告中列明。没有可转换的函数时保留报告并返回 2。输入错误或解析失败也返回 2。
+解析失败时不发布半成品。至少生成一个入口时退出码为 0，即使部分函数跳过也会在报告中列明。没有可转换的函数时保留报告并返回 2。输入错误或解析失败也返回 2。
 
 ## 从 SystemVerilog 调用
 
@@ -115,16 +123,16 @@ import "DPI-C" function shortint unsigned dpi_sum(
 | 一维显式数组参数 | `const svOpenArrayHandle` | `input T argN[]` 或 `inout T argN[]` |
 | C++ 标量 `const T&` / `T&` | 对应标量 / 指向该标量的指针 | `input T` / `inout T` |
 
-- `long`、`size_t`、`stdint.h` 类型和 `using` 别名按本机 Clang 解析出的宽度和符号处理。解析、编译和仿真需使用一致的 ABI。部分 Verilator 版本将 `shortreal` 提升为 `real`，会改变 DPI 原型。遇到 SHORTREAL 警告时应改用支持该类型的模拟器，或把模型对外接口改成 `double` 后再转换。
+- 解析、编译和仿真需使用一致的 ABI。部分 Verilator 版本将 `shortreal` 提升为 `real`，会改变 DPI 原型。遇到 SHORTREAL 警告时应改用支持该类型的模拟器，或把模型对外接口改成 `double` 后再转换。
 - 普通指针（包括 `char *` 和 `const char *`）均按不透明句柄传递，不推断字符串或数组。SV 可以保存、传回句柄，无法直接解引用。只能传入类型匹配、生命周期有效的 C/C++ 地址，是否允许 `null` 由原函数决定。句柄的所有权和释放方式仍由模型管理。
 - 参数在同一编译单元的声明或定义中明确为一维数组时，按数组处理。支持整数、布尔和浮点元素。只读元素用 `input`，其余用 `inout`。请传入从 0 开始升序索引、连续存储的同类型 unpacked 数组。入口通过 `svGetArrayPtr` 直接访问数据，函数不能在返回后继续持有该地址。
 - 入口检查数组维数、已知的最小长度、存储字节数和直接访问能力。空数组、不满足长度或无连续 C 布局时向 stderr 输出诊断，跳过调用，非 void 返回零或空句柄。对于 `T a[]`、变长数组或独立长度参数，调用者仍需保证算法实际访问不越界。
-- 仅分析输入源文件及其实际包含的项目头文件中生效的自由函数定义。头文件里重复出现的同一份定义只导出一次。仅声明的外部函数、未包含的头文件、类成员和未启用的条件编译分支不单独导出。所有源文件应能一起链接，测试程序和互斥实现应先移出输入树。
+- 脚本以自由函数定义为转换对象。头文件里重复出现的同一份定义只导出一次。仅声明的外部函数、未包含的头文件和类内定义的成员函数不单独导出。所有源文件应能一起链接，测试程序和互斥实现应先移出输入树。
 - 按值传递的结构体、类、函数指针、多级指针、多维数组、可变参数、函数模板等会记入跳过列表。建议先写一个参数明确的普通函数适配复杂接口。C++ 异常须在模型侧捕获。转换报告表示入口已生成，实际兼容性仍需通过编译与仿真验证。
 
 ## 验证
 
-下面的基础测试会实际编译共享库并通过 Python `ctypes` 调用。另设两个环境变量后，同一命令还会编译 `examples/bench.sv` 并用 Verilator 验证数组读写、句柄、布尔值、引用和重载。Verilator 的构建目录不能包含空格。
+在 Windows 上可运行 `python -m unittest discover -s tests -v`。纯 Python 转换测试在隔离环境中运行，禁用第三方包并清空工具搜索路径。Linux 环境中有 Make 时，基础测试还会编译共享库并通过 Python `ctypes` 调用。另设两个环境变量后，同一命令还会编译 `examples/bench.sv` 并用 Verilator 验证数组读写、句柄、布尔值、引用和重载。Verilator 的构建目录不能包含空格。
 
 ```bash
 python3 -m unittest discover -s tests -v
