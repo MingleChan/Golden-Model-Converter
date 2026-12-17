@@ -119,6 +119,26 @@ template<typename T> T twice(T a) { return a + a; }
         self.assertIn("dpi_work_2(int arg0)", header)
         self.assertIn("dpi_dpi_work(void)", header)
 
+    def test_windows_parse_only(self):
+        import convert
+        source = Path("src/AVP.cpp")
+        (self.model / "src").mkdir()
+        (self.model / source).write_text(
+            '#include "svdpi.h"\nint avp(svBit b) { return b; }\n')
+        (self.model / "debug.log").touch()
+        fallback = self.work / "svdpi.h"
+        fallback.write_text(convert.DPI_PARSE_HEADER)
+        exports, skipped, files, used = convert.analyze(
+            self.model, [source], ["--target=x86_64-pc-windows-msvc", "-nostdinc"], fallback)
+        self.assertTrue(used)
+        self.assertEqual(len(exports[source]), 1)
+        self.assertEqual(files, {source})
+        self.convert()
+        self.assertEqual({p.relative_to(self.out).as_posix()
+                          for p in self.out.rglob("*") if p.is_file()},
+                         {"src/AVP.cpp", "Makefile", "golden_dpi.h",
+                          "golden_dpi.sv", "conversion_report.md"})
+
     def test_invalid_input(self):
         self.convert(status=2)
         (self.model / "incomplete.c").write_text('#include "missing.h"\n')

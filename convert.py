@@ -219,7 +219,31 @@ def functions(cursor, root):
             yield child
 
 
-def analyze(root, sources, flags):
+# Parsed only when no project, simulator or system header is available.
+DPI_PARSE_HEADER = """#pragma once
+typedef unsigned char svScalar;
+typedef svScalar svBit, svLogic;
+typedef unsigned int svBitVecVal;
+typedef struct { unsigned int aval, bval; } svLogicVecVal;
+typedef void *svOpenArrayHandle;
+typedef void *svScope;
+#ifdef __cplusplus
+extern "C" {
+#endif
+void *svGetArrayPtr(const svOpenArrayHandle);
+void *svGetArrElemPtr1(const svOpenArrayHandle, int);
+int svDimensions(const svOpenArrayHandle);
+int svSize(const svOpenArrayHandle, int);
+int svSizeOfArray(const svOpenArrayHandle);
+#ifdef __cplusplus
+}
+#endif
+"""
+
+
+def analyze(root, sources, flags, fallback):
+    files = set(sources)
+    used_fallback = False
     index = ci.Index.create()
     exports = defaultdict(list)
     skipped = []
@@ -228,9 +252,17 @@ def analyze(root, sources, flags):
     for source in sources:
         cpp = source.suffix != ".c"
         std = "-std=gnu++17" if cpp else "-std=gnu11"
-        tu = index.parse(str(root / source), args=[std, "-fPIC", *flags])
+        tu = index.parse(str(root / source), args=[std, *flags, "-idirafter", str(fallback.parent)])
+        for inclusion in tu.get_includes():
+            path = Path(inclusion.include.name).resolve()
+            if path == fallback:
+                used_fallback = True
+            elif path.is_relative_to(root):
+                files.add(path.relative_to(root))
         errors = [str(d) for d in tu.diagnostics if d.severity >= ci.Diagnostic.Error]
         if errors:
+            if used_fallback:
+                errors.append("当前使用简化的 svdpi.h，请用 -I 指定仿真器头文件目录。")
             raise ValueError(f"{source} 解析失败\n" + "\n".join(errors))
         declarations = list(functions(tu.cursor, root))
         # A prototype may express an array bound that the definition spells as T*.
@@ -276,7 +308,7 @@ def analyze(root, sources, flags):
                 n += 1
                 export.symbol = f"{base}_{n}"
             symbols.add(export.symbol)
-    return exports, skipped
+    return exports, skipped, files, used_fallback
 
 
 def makefile(sources, flags):
@@ -306,21 +338,17 @@ clean:
 """]
     for i, source in enumerate(sources):
         compiler = "$(CC) $(CFLAGS)" if source.suffix == ".c" else "$(CXX) $(CXXFLAGS)"
-        escaped = str(source).replace(" ", "\\ ")
+        escaped = source.as_posix().replace(" ", "\\ ")
         lines.append(f""".dpi_build/{i}.o: {escaped} Makefile | .dpi_build
 	{compiler} $(CPPFLAGS) $(MODEL_FLAGS) $(if $(SVDPI_INC),-I"$(SVDPI_INC)") -fPIC -MMD -MP -c "./$<" -o $@
 """)
     return "\n".join(lines)
 
 
-def generate(root, out, sources, flags, exports, skipped):
-    shutil.copytree(root, out, dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns(".git", "__pycache__", "*.so", "*.o"),
-                    copy_function=shutil.copyfile)
-    # GNU Make chooses these names ahead of Makefile.
-    for name in ("GNUmakefile", "makefile"):
-        if (out / name).is_file():
-            (out / name).unlink()
+def generate(root, out, sources, flags, exports, skipped, files, used_fallback):
+    for path in files:
+        (out / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / path, out / path)
     count = sum(map(len, exports.values()))
     header = """#ifndef GOLDEN_DPI_H_INCLUDED
 #define GOLDEN_DPI_H_INCLUDED
@@ -333,6 +361,10 @@ extern "C" {
     report = ["# DPI-C 转换报告", "",
               f"源文件 {len(sources)} 个，已生成接口 {count} 个，跳过 {len(skipped)} 个。",
               "", "## 已生成的接口", ""]
+    if used_fallback:
+        note = "解析使用了临时简化版 svdpi.h，编译时请提供真实仿真器头文件。"
+        print(note)
+        report[2:2] = [note, ""]
     for source, group in exports.items():
         with (out / source).open("a", encoding="utf-8") as f:
             f.write('\n\n/* Generated DPI-C entry points */\n#include "golden_dpi.h"\n')
@@ -369,7 +401,7 @@ def compiler_flags(root, includes, defines):
         path = path.resolve(strict=True)
         flags.append("-I" + str(path))
         relative = path.relative_to(root) if path.is_relative_to(root) else path
-        build.append("-I" + str(relative))
+        build.append("-I" + relative.as_posix())
     for define in defines:
         flags.append("-D" + define)
         build.append("-D" + define)
@@ -397,16 +429,19 @@ def convert(args):
         if path.is_symlink():
             raise ValueError(f"输入目录包含符号链接 {rel}，请先换成实际文件")
         if path.is_file() and path.suffix in SOURCES:
-            if not re.fullmatch(r"[\w./ +@-]+", str(rel)):
+            if not re.fullmatch(r"[\w./ +@-]+", rel.as_posix()):
                 raise ValueError(f"Makefile 不支持此源文件名 {rel}")
             sources.append(rel)
     if not sources:
         raise ValueError("目录中未找到 C/C++ 源文件")
     parse_flags, build_flags = compiler_flags(root, args.includes, args.defines)
-    exports, skipped = analyze(root, sources, parse_flags)
     with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
+        fallback = Path(tmp) / "svdpi.h"
+        fallback.write_text(DPI_PARSE_HEADER, encoding="ascii")
+        analysis = analyze(root, sources, parse_flags, fallback)
         staged = Path(tmp) / "converted"
-        generate(root, staged, sources, build_flags, exports, skipped)
+        generate(root, staged, sources, build_flags, *analysis)
+        exports, skipped = analysis[:2]
         staged.rename(output)
     count = sum(map(len, exports.values()))
     print(f"{output}  生成 {count} 个 DPI-C 接口，跳过 {len(skipped)} 个。详见 conversion_report.md")

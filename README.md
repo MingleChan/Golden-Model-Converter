@@ -4,7 +4,22 @@
 
 脚本在每份源文件的副本末尾追加 DPI-C 函数定义，将转换后的函数声明集中写入 `golden_dpi.h`，并生成配套的 SV package。算法本体、原有头文件、宏、内部调用和 C++ 重载都沿用原来的类型。比如 `bool` 改成 `svBit` 后，直接修改函数体可能改变赋值和算术行为。通过入口函数转换，算法内部仍按 `bool` 运算。
 
-## 快速运行
+## Windows 只生成文件
+
+在 PowerShell 中执行以下命令。转换阶段不调用 Make、不构建动态库，也不运行模型。
+
+```powershell
+python -m pip install -r requirements.txt
+python .\convert.py .\AVP_GC
+```
+
+输出在同级的 `AVP_GC_converted`。只保留源文件、实际引用的项目头文件和其他 include 依赖、生成的 DPI 接口、报告和 Makefile。不会复制未引用的文件或仿真日志。
+
+脚本优先读取真实的 `svdpi.h`。缺失时会临时提供常见 DPI 类型及部分数组函数声明，仅用于解析，报告中会标明。若使用其他 DPI API，请运行 `python .\convert.py .\AVP_GC -I "D:\simulator\include"` 指定真实头文件目录。若缺少 C/C++ 标准头文件，请安装 Visual Studio Build Tools 的 C++ 工作负载和 Windows SDK，必要时从 Developer PowerShell 运行。
+
+输出 Makefile 供后续 Linux 构建使用，`-fPIC` 仅出现在编译命令中。若将输出移至 Linux，请调整外部绝对路径，并核对平台相关类型及条件宏，尤其是 Windows 的 `long` 通常为 32 位，64 位 Linux 通常为 64 位。
+
+## Linux 转换和可选构建
 
 推荐 Linux、Python 3.9+、GNU Make、GCC/G++ 或 Clang/Clang++。解析需要 C/C++ 标准库开发头文件。唯一的 Python 依赖是 `libclang`，用来执行预处理、分析声明和追溯多层别名。建议在虚拟环境中安装，避免与单独的 `clang` Python 包冲突。
 
@@ -22,7 +37,7 @@ export SVDPI_INC=/path/to/simulator/include
 make -C examples/model_converted all
 ```
 
-将 `SVDPI_INC` 设为**直接包含 svdpi.h 的目录**。例如 Verilator 安装树下的 `include/vltstd`。也可以编辑输出 Makefile 中的 `SVDPI_INC ?=`，或运行 `make SVDPI_INC=/path/to/include`。只做转换通常无需安装仿真器。如果原始源码就引用了 `svdpi.h`，转换时也要传 `-I "$SVDPI_INC"`。
+将 `SVDPI_INC` 设为**直接包含 svdpi.h 的目录**。例如 Verilator 安装树下的 `include/vltstd`。也可以编辑输出 Makefile 中的 `SVDPI_INC ?=`，或运行 `make SVDPI_INC=/path/to/include`。只做转换通常无需安装仿真器。如需用真实的仿真器头文件解析原始源码，转换时可传 `-I "$SVDPI_INC"`。
 
 `-I` 和 `-D` 可重复使用，按运行脚本时的当前目录解析相对路径。输入根目录自动加入搜索路径。输入树内部的搜索路径会重定位至输出树，外部路径保持绝对路径。示例命令如下。
 
