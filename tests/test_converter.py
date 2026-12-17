@@ -1,0 +1,144 @@
+"""Run with python3 -m unittest discover -s tests -v."""
+
+import ctypes
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ConversionTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name)
+        self.model = self.work / "golden model"
+        self.model.mkdir()
+        self.out = self.work / "golden model_converted"
+
+    def convert(self, *flags, status=0):
+        result = subprocess.run([sys.executable, ROOT / "convert.py", self.model, *flags],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, status, result.stderr + result.stdout)
+        return result
+
+    def make(self, *args):
+        subprocess.run(["make", "-j2", *args], cwd=self.out, check=True)
+
+    def example(self):
+        shutil.copytree(ROOT / "examples/model", self.model, dirs_exist_ok=True)
+        self.convert("-I", self.model / "inc")
+
+    def test_mixed(self):
+        self.example()
+        imports = (self.out / "golden_dpi.sv").read_text()
+        self.assertIn("dpi_sum(input shortint unsigned arg0[], input chandle arg1)", imports)
+        self.assertIn("dpi_scale(inout int arg0[], input int arg1)", imports)
+        self.assertIn("dpi_math_bump(inout int arg0, inout bit arg1)", imports)
+        self.assertIn("function chandle dpi_math_get_handle()", imports)
+        self.assertIn("function int dpi_math_add_2", imports)
+        report = (self.out / "conversion_report.md").read_text()
+        self.assertIn("sample sum(const sample *a, sample *other)", report)
+        self.assertIn("unsigned short dpi_sum(const svOpenArrayHandle", report)
+        self.assertIn("bool positive(int i)", report)
+        self.assertEqual(report.count("原始签名"), 9)
+        self.assertEqual((self.model / "inc/defs.h").read_bytes(),
+                         (self.out / "inc/defs.h").read_bytes())
+        self.assertNotIn("dpi_sum", (self.model / "impl/alg.c").read_text())
+        self.assertIn("已存在", self.convert(status=2).stderr)
+
+    def test_library(self):
+        (self.model / "types.h").write_text("""
+#pragma once
+#include <stdint.h>
+typedef uint64_t Wide;
+static inline int helper(int a) { return a + OFFSET; }
+""")
+        (self.model / "one file.c").write_text("""
+#include "types.h"
+#include <stdbool.h>
+Wide shift(Wide a) { return a << 1; }
+bool check(int a) { return helper(a) == 42; }
+double plus(float x, double y) { return x + y; }
+""")
+        (self.model / "one file.cpp").write_text("""
+#include "types.h"
+namespace alg {
+enum class Mode : uint16_t { First, Second };
+Mode mode(Mode m) { return m; }
+void adjust(int &a) { a = helper(a); }
+}
+""")
+        self.convert("-DOFFSET=2")
+        header = (self.out / "golden_dpi.h").read_text()
+        self.assertEqual(header.count("dpi_helper("), 1)
+        self.assertIn("unsigned short dpi_alg_mode", header)
+        self.assertIn("double dpi_plus(float arg0, double arg1)", header)
+        # Only the scalar svBit typedef is required in this simulator-free test.
+        (self.work / "svdpi.h").write_text("typedef unsigned char svBit;\n")
+        self.make("all", f"SVDPI_INC={self.work}")
+        so = self.out / "libgolden.so"
+        lib = ctypes.CDLL(str(so))
+        lib.dpi_shift.argtypes = [ctypes.c_uint64]
+        lib.dpi_shift.restype = ctypes.c_uint64
+        self.assertEqual(lib.dpi_shift(1 << 62), 1 << 63)
+        lib.dpi_check.restype = ctypes.c_ubyte
+        self.assertTrue(lib.dpi_check(40))
+        x = ctypes.c_int(20)
+        lib.dpi_alg_adjust(ctypes.byref(x))
+        self.assertEqual(x.value, 22)
+        self.make("clean")
+        self.assertFalse(so.exists())
+        self.assertFalse((self.out / ".dpi_build").exists())
+
+    def test_unsupported(self):
+        (self.model / "bad.cpp").write_text("""
+struct X { int a; };
+int by_value(X x) { return x.a; }
+void var(int x, ...) {}
+void callback(int (*cb)(int)) {}
+void matrix(int a[][2]) {}
+template<typename T> T twice(T a) { return a + a; }
+""")
+        self.convert(status=2)
+        report = (self.out / "conversion_report.md").read_text()
+        for name in ("by_value", "var", "callback", "matrix", "twice"):
+            self.assertIn(name, report)
+        self.assertNotIn('import "DPI-C"', (self.out / "golden_dpi.sv").read_text())
+
+    def test_name_collisions(self):
+        (self.model / "a.c").write_text("int work(int a) { return a; }\n")
+        (self.model / "z.c").write_text("int dpi_work(void) { return 7; }\n")
+        self.convert()
+        header = (self.out / "golden_dpi.h").read_text()
+        self.assertIn("dpi_work_2(int arg0)", header)
+        self.assertIn("dpi_dpi_work(void)", header)
+
+    def test_invalid_input(self):
+        self.convert(status=2)
+        (self.model / "incomplete.c").write_text('#include "missing.h"\n')
+        self.assertIn("missing.h", self.convert(status=2).stderr)
+        self.assertFalse(self.out.exists())
+
+    @unittest.skipUnless(os.environ.get("VERILATOR") and os.environ.get("SVDPI_INC"),
+                         "Set VERILATOR and SVDPI_INC for end-to-end simulation")
+    def test_simulation(self):
+        self.example()
+        self.make("all")
+        # Verilator rejects spaces in its build directory. Stage the two inputs.
+        for name in ("libgolden.so", "golden_dpi.sv"):
+            shutil.copyfile(self.out / name, self.work / name)
+        subprocess.run([os.environ["VERILATOR"], "--binary", "--top-module", "bench",
+                        "-j", "2", "golden_dpi.sv", ROOT / "examples/bench.sv",
+                        "-LDFLAGS", "../libgolden.so -Wl,--export-dynamic"],
+                       cwd=self.work, check=True)
+        subprocess.run(["./Vbench"], cwd=self.work / "obj_dir", check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
